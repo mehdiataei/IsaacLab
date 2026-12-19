@@ -63,7 +63,7 @@ class NeRDSolverCfg(NewtonSolverCfg):
     """
 
     coupling: FloatingBaseCoupling | None = None
-    """Optional single-pass coupling between the predicted floating robot and one free body per world.
+    """Optional single-pass coupling between the predicted floating robot and one or more free bodies per world.
 
     For Newton ADMM, leave this unset and use this configuration as the robot entry in a
     :class:`~isaaclab_newton.physics.coupling.CouplerAdmmCfg`.

@@ -167,6 +167,8 @@ In ``scripts/neural/quadruped_contact.py`` a FlashNeRD model predicts the robot'
 pose, joint positions and velocities. MuJoCo Warp advances a 5 kg box. Contact changes both
 states before the next frame. You can run the impact test without a walking policy. For
 walking, a separate RSL-RL policy reads the task observations and sets joint targets.
+The example uses the task's policy action limits during playback. It reports the mean
+change in horizontal position of the robot and the box over the run.
 
 Use a CUDA device and versions of Newton and newton-neural with
 ``FloatingBaseCoupling`` and ``SolverNeRD`` coupling support. With compatible sibling checkouts
@@ -207,14 +209,22 @@ Add ``--viz newton`` on a machine with a display to watch the interaction.
   with prediction. The box solve uses the predicted motion of the contact points. The
   opposing impulse corrects the floating base and individual joints along the contact path.
   Treating the joint responses independently saves work but can change how far the box moves.
+  The same configuration can advance multiple free objects per world. Give each a free
+  joint and include object-to-object pairs in the scene's collision filters. The objects
+  can have different masses and inertias across environments. Keep the robot's physical
+  properties consistent with the checkpoint.
 * ``admm`` uses :class:`~isaaclab_newton.physics.coupling.CouplerAdmmCfg` with the robot and
-  box as separate entries. Newton iterates on the contact forces, and the robot uses its
+  box as separate entries. ``MJWarpSolverCfg.use_speculative_contacts`` lets the box
+  anticipate contact with the floor. Newton iterates on the contact forces, and the robot uses its
   full joint-space inertia to correct the same prediction each time. Only one prediction
   enters the model history per frame. More iterations cost more and can still leave some
   overlap. The settings in this example are specific to the robot, box and timestep.
 
-The robot already learned its foot support in training. Both modes keep the task's original
-foot colliders for the ground and use convex hulls of the visible links for the box.
+The robot learned foot support in training. Both modes keep the task's original foot
+colliders for the ground and use convex hulls of the visible links for the box. In Fast
+mode, Newton also checks the other link hulls against the ground when correcting an
+impact. This can reduce overlap if the robot tips. The predictor is still responsible
+for ground support and may be unreliable after a fall.
 Neither mode solves the complete robot and box together in MuJoCo Warp. Compare against
 the numerical task before relying on the result for sustained pushing.
 

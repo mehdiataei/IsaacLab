@@ -16,6 +16,7 @@ import warp as wp
 from isaaclab_newton.physics import NewtonSolver
 from newton import CollisionPipeline, Model
 from newton.solvers import SolverBase, SolverMuJoCo
+from newton.solvers.experimental.coupled import CouplingInterface, ModelView
 from newton_neural.models import NeRDBase
 from newton_neural.solvers import SolverNeRD, SolverNeRDMuJoCo, load_nerd
 from newton_neural.systems import SystemArticulation
@@ -40,7 +41,7 @@ class NeRDSolver(NewtonSolver):
     Key semantics declared to Isaac Lab:
 
     - Imports scenes with MuJoCo USD schemas so the resulting ``newton.Model`` matches recording.
-    - Uses Newton's collision pipeline. The single-pass coupling reports solved forces on the free body.
+    - Uses Newton's collision pipeline. The single-pass coupling reports solved forces on free bodies.
       Contact sensors on other pairs read penetration-based normal-force estimates.
     - Rejects IMU, PVA, and joint-wrench sensors (accelerations and reaction wrenches are not computed).
     - A coupled entry applies body wrenches to its prediction. Standalone prediction ignores external forces.
@@ -62,8 +63,6 @@ class NeRDSolver(NewtonSolver):
     @classmethod
     def coupling_error(cls, cfg: NeRDSolverCfg, in_place: bool) -> str | None:
         """Let the outer solver provide contact forces to a floating robot entry."""
-        from newton.solvers.experimental.coupled import CouplingInterface
-
         if not issubclass(SolverNeRD, CouplingInterface):
             return "requires a newton-neural version with SolverNeRD coupling support"
         if cfg.coupling is not None or cfg.overlap_inference:
@@ -99,10 +98,8 @@ class NeRDSolver(NewtonSolver):
         return solver
 
     def applies_body_forces(self) -> bool:
-        """Only a coupled entry applies body wrenches to the prediction."""
-        from newton.solvers.experimental.coupled import ModelView
-
-        return isinstance(self.native.model, ModelView)
+        """The single-pass solve consumes free-body wrenches. A coupled entry consumes robot wrenches."""
+        return self.cfg.coupling is not None or isinstance(self.native.model, ModelView)
 
     def supports_capture(self) -> bool:
         """Return ``True`` on CUDA only (Warp CPU capture omits PyTorch ops)."""

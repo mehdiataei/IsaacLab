@@ -123,6 +123,14 @@ class MJWarpSolverCfg(NewtonSolverCfg):
         :class:`ValueError` because the two collision modes are mutually exclusive.
     """
 
+    use_speculative_contacts: bool = False
+    """Include normal constraints for separated Newton contacts that may close during the step.
+
+    This experimental option requires the Warp backend, :attr:`use_mujoco_contacts` set to False,
+    and Euler or implicitfast integration. The Newton collision pipeline must supply separated
+    contact candidates within the expected travel distance of a step.
+    """
+
     tolerance: float = 1e-6
     """Solver convergence tolerance for the constraint residual.
 

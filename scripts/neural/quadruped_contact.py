@@ -13,13 +13,10 @@ See the neural robot dynamics guide for recording, training and policy export co
 import argparse
 from pathlib import Path
 
-import warp as wp
-
-wp.config.enable_backward = False
-
 import newton
 import numpy as np
 import torch
+import warp as wp
 from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCollisionPipelineCfg
 from isaaclab_newton.physics.coupling import CouplerAdmmCfg, CouplerEntryCfg
 from isaaclab_newton.sim.schemas import NewtonCollisionCfg
@@ -34,7 +31,6 @@ from isaaclab.envs import ManagerBasedRLEnv, ManagerBasedRLEnvCfg
 from isaaclab.envs.mdp import reset_scene_to_default
 from isaaclab.managers import EventTermCfg
 from isaaclab.scene import CollisionGroupCfg
-from isaaclab.utils import configclass
 
 import isaaclab_tasks  # noqa: F401
 from isaaclab_tasks.utils import resolve_task_config
@@ -42,30 +38,23 @@ from isaaclab_tasks.utils import resolve_task_config
 TASK = "IsaacContrib-Velocity-Flat-AnymalC"
 
 
-@configclass
-class _BoxSolverCfg(MJWarpSolverCfg):
-    """Use Newton's speculative floor contacts at the checkpoint's frame duration."""
-
-    use_mujoco_contacts: bool = False
-    use_speculative_contacts: bool = True
-
-
-def _contact_hull(points: np.ndarray) -> newton.Mesh:
-    """Retain the most exposed points until the link surface is within 1 mm of the hull."""
+def _contact_hull(points: np.ndarray, *, tolerance: float = 0.001, max_vertices: int = 128) -> newton.Mesh:
+    """Fit a link hull until its maximum plane error is within tolerance [m] or the vertex budget is full."""
     points = points[ConvexHull(points).vertices]
     selected = np.unique([points.argmin(axis=0), points.argmax(axis=0)])
-    while len(selected) < 128:
+    # The most distant vertex preserves protrusions on the torso and hips under a tight budget.
+    while len(selected) < max_vertices:
         planes = ConvexHull(points[selected]).equations
         distance = points @ planes[:, :3].T + planes[:, 3]
         vertex, face = np.unravel_index(distance.argmax(), distance.shape)
-        if distance[vertex, face] < 0.001:
+        if distance[vertex, face] <= tolerance:
             break
         selected = np.append(selected, vertex)
-    return newton.Mesh(points[selected], [], maxhullvert=128, compute_inertia=False).compute_convex_hull()
+    return newton.Mesh(points[selected], [], maxhullvert=max_vertices, compute_inertia=False).compute_convex_hull()
 
 
 def _spawn_robot(*args, **kwargs) -> Usd.Prim:
-    """Use one convex hull per visible link for box contacts. Keep the task's locomotion shapes."""
+    """Add a convex hull for each visible link and retain the task's locomotion shapes."""
     root = sim_utils.spawn_from_usd(*args, **kwargs)
     cache = UsdGeom.XformCache(0)
     links = {}
@@ -102,16 +91,19 @@ def _spawn_robot(*args, **kwargs) -> Usd.Prim:
 
 def configure(cfg: ManagerBasedRLEnvCfg, coupling: str, *, walk: bool) -> None:
     """Add one box per world and select who resolves its contacts with the robot."""
+    if coupling not in ("fast", "admm"):
+        raise ValueError(f"Unknown coupling mode: {coupling!r}")
+    # Cover a frame of closing motion without inflating the physical shapes.
+    contact_gap = 0.08
     cfg.scene.box = RigidObjectCfg(
         prim_path="{ENV_REGEX_NS}/Box",
         spawn=sim_utils.CuboidCfg(
             size=(0.4, 0.4, 0.4),
             mass_props=sim_utils.MassCfg(mass=5.0),
             rigid_props=sim_utils.UsdPhysicsRigidBodyCfg(rigid_body_enabled=True),
-            # Cover one frame of closing motion without enlarging the physical box.
             collision_props=[
                 sim_utils.UsdPhysicsCollisionCfg(collision_enabled=True),
-                NewtonCollisionCfg(contact_gap=0.08),
+                NewtonCollisionCfg(contact_gap=contact_gap),
             ],
             visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.72, 0.35, 0.12)),
         ),
@@ -120,24 +112,30 @@ def configure(cfg: ManagerBasedRLEnvCfg, coupling: str, *, walk: bool) -> None:
             lin_vel=(0.0, 0.0, 0.0) if walk else (-2.5, 0.0, 0.0),
         ),
     )
-    # The locomotion colliders omit parts of the torso and hips. Use only the hulls
-    # against the box and keep the foot contact geometry from training on the floor.
+    # Use the link hulls against the box and to catch the torso and legs when
+    # the robot tips. Only the original foot shapes should touch the floor.
     cfg.scene.robot.spawn.func = _spawn_robot
     cfg.scene.collision_filter = {
         "floor": CollisionGroupCfg(prim_path_exprs=(cfg.scene.terrain.prim_path + "/.*",)),
         "box": CollisionGroupCfg(
-            prim_path_exprs=("{ENV_REGEX_NS}/Box/.*",),
-            filtered_groups=("links", "floor"),
+            prim_path_exprs=(f"{cfg.scene.box.prim_path}/.*",),
+            filtered_groups=("links", "foot_hulls", "floor"),
             invert_filtered_groups=True,
         ),
         "links": CollisionGroupCfg(
-            prim_path_exprs=("{ENV_REGEX_NS}/Robot/.*/contact_hull",),
-            filtered_groups=("box",),
+            prim_path_exprs=(f"{cfg.scene.robot.prim_path}/.*/contact_hull",),
+            filtered_groups=("box", "floor"),
             invert_filtered_groups=True,
+        ),
+        "foot_hulls": CollisionGroupCfg(
+            prim_path_exprs=(f"{cfg.scene.robot.prim_path}/.*_FOOT/contact_hull",),
+            filtered_groups=("floor",),
         ),
     }
     physics = cfg.sim.physics
-    physics.collision_cfg = NewtonCollisionPipelineCfg(rigid_contact_max=128 * cfg.scene.num_envs)
+    physics.collision_cfg = NewtonCollisionPipelineCfg(
+        rigid_contact_max=128 * cfg.scene.num_envs, speculative_contact_gap_max=contact_gap
+    )
     robot = physics.solver_cfg
     if coupling == "fast":
         from newton.solvers.experimental.coupled import FloatingBaseCoupling
@@ -151,7 +149,9 @@ def configure(cfg: ManagerBasedRLEnvCfg, coupling: str, *, walk: bool) -> None:
                 CouplerEntryCfg(name="robot", solver_cfg=robot, bodies=[cfg.scene.robot.prim_path]),
                 CouplerEntryCfg(
                     name="box",
-                    solver_cfg=_BoxSolverCfg(nconmax=16, njmax=64, cone="elliptic"),
+                    solver_cfg=MJWarpSolverCfg(
+                        nconmax=16, njmax=64, cone="elliptic", use_mujoco_contacts=False, use_speculative_contacts=True
+                    ),
                     bodies=[cfg.scene.box.prim_path],
                     include_static_shapes=True,
                 ),
@@ -183,23 +183,26 @@ def configure(cfg: ManagerBasedRLEnvCfg, coupling: str, *, walk: bool) -> None:
 
 
 @torch.inference_mode()
-def run(env: ManagerBasedRLEnv, policy_path: Path | None, steps: int) -> None:
+def run(env: ManagerBasedRLEnv, policy_path: Path | None, steps: int, clip_actions: float | None) -> None:
     """Drive the robot through the task's ordinary joint targets."""
     policy = torch.jit.load(str(policy_path), map_location=env.device).eval() if policy_path else None
     obs, _ = env.reset()
     action = torch.zeros(env.num_envs, env.action_manager.total_action_dim, device=env.device)
-    box = env.scene["box"]
-    start = box.data.root_pos_w.torch[:, 0].clone()
+    start = {name: env.scene[name].data.root_pos_w.torch[:, :2].clone() for name in ("robot", "box")}
     for _ in range(steps):
         if policy is not None:
-            # Match RSL-RL's action clipping for the ANYmal C neural task.
-            action = policy(obs["policy"]).clamp(-1.5, 1.5)
+            action = policy(obs["policy"])
+            if clip_actions is not None:
+                action = action.clamp(-clip_actions, clip_actions)
         obs, _, _, _, _ = env.step(action)
-    displacement = box.data.root_pos_w.torch[:, 0] - start
-    print(f"Mean box displacement along x after {steps * env.step_dt:.2f} s was {displacement.mean().item():+.3f} m.")
+    print(f"Mean displacement over {steps * env.step_dt:.2f} s")
+    for name, initial in start.items():
+        dx, dy = (env.scene[name].data.root_pos_w.torch[:, :2] - initial).mean(dim=0).tolist()
+        print(f"  {name:5s}  x {dx:+.3f} m  y {dy:+.3f} m")
 
 
 def main() -> None:
+    wp.config.enable_backward = False
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--coupling", choices=("fast", "admm"), default="fast")
     parser.add_argument("--checkpoint", type=Path, help="FlashNeRD checkpoint. Defaults to the task's trained model.")
@@ -208,7 +211,11 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=175)
     add_launcher_args(parser)
     args = parser.parse_args()
-    cfg, _ = resolve_task_config(TASK, None, overrides=["physics=newton_nerd"], play_mode=True)
+    if args.steps < 1 or args.num_envs < 1:
+        parser.error("--steps and --num_envs must be positive")
+    # Use the same action limits as training when playing back an exported policy.
+    agent_entry = "rsl_rl_cfg_entry_point" if args.policy else None
+    cfg, agent = resolve_task_config(TASK, agent_entry, overrides=["physics=newton_nerd"], play_mode=True)
     cfg.scene.num_envs = args.num_envs
     cfg.seed = 0
     if args.checkpoint:
@@ -217,7 +224,7 @@ def main() -> None:
     with launch_simulation(cfg, args):
         env = ManagerBasedRLEnv(cfg)
         try:
-            run(env, args.policy, args.steps)
+            run(env, args.policy, args.steps, agent.clip_actions if agent is not None else None)
         finally:
             env.close()
 

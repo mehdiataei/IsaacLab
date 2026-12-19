@@ -907,7 +907,7 @@ class NewtonBackend:
         """Return the :class:`~newton.CollisionPipeline` arguments of :attr:`NewtonCfg.collision_cfg`."""
         collision_cfg = self.cfg.collision_cfg
         args = collision_cfg.to_pipeline_args() if collision_cfg is not None else {"broad_phase": "explicit"}
-        args["deterministic"] = self.deterministic_mode != wp.DeterministicMode.NOT_GUARANTEED
+        args["deterministic"] = self.deterministic_mode
         return args
 
     def _launch(self, key: str | tuple[str, int], fn: Callable[..., None], *args: Any) -> None:
