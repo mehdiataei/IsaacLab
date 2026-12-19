@@ -141,25 +141,101 @@ Franka reach and ANYmal C flat use ``physics=newton_nerd``. Allegro uses
 For standalone dynamics, the task preset declares one recorded control period as ``sim.dt`` and
 sets ``decimation=1`` and ``num_substeps=1``. The environment control period is preserved, and
 simulation time advances by the declared timestep. The free-motion model advances each MuJoCo Warp
-solver substep, retaining numerical contacts and object dynamics. Native stepping rejects a timestep
+solver substep, retaining numerical contacts and object dynamics. The state predictor rejects a timestep
 that differs from the checkpoint frame.
 
 Each solver adapter loads its checkpoint once during normal solver construction.
 NewtonBackend owns initialization, contacts, graph capture, resets and pending model changes.
-The native solver consumes the controls declared by its model directly from Newton's control buffers.
+The state predictor consumes the controls declared by its model directly from Newton's control buffers.
 
 The physical-model contract checks robot masses, inertias, centres of mass and armature. Free-motion
 models also check drive gains. Binding separately checks joint structure, frames and gravity. A mismatch
 requires recording and training a compatible checkpoint. The nominal task configurations omit known
-unsupported robot randomization. Runtime mutations retain the native solver's explicit warnings.
+unsupported robot randomization. Runtime mutations retain the state predictor's explicit warnings.
 For bounded exploration, sampling uses the action term's declared bounds. Deployment task presets
 declare matching clipping.
 
 Standalone learned dynamics do not compute joint reaction wrenches or accelerations, and reject sensors
 that require those values. Contact-force observables are penetration-based indicators, not calibrated
-force measurements. External body forces do not affect the standalone model. Use free-motion coupling
-when numerical contact with other moving bodies is required. Neural solvers currently reject coupled-solver
-entries.
+force measurements. External body forces do not affect the standalone model. For a floating robot,
+the state predictor also supports the two forms of contact exchange below.
+
+Couple a walking ANYmal C to a box
+-----------------------------------
+
+In ``scripts/neural/quadruped_contact.py`` a FlashNeRD model predicts the robot's next base
+pose, joint positions and velocities. MuJoCo Warp advances a 5 kg box. Contact changes both
+states before the next frame. You can run the impact test without a walking policy. For
+walking, a separate RSL-RL policy reads the task observations and sets joint targets.
+
+Use a CUDA device and versions of Newton and newton-neural with
+``FloatingBaseCoupling`` and ``SolverNeRD`` coupling support. With compatible sibling checkouts
+of all three projects, start in Isaac Lab and install the two local packages last. The
+``--no-sync`` flag keeps these versions in the environment.
+
+.. code-block:: bash
+
+   uv sync --frozen --extra newton-neural --extra rsl-rl
+   cd ..
+   uv pip install --python IsaacLab/.venv/bin/python --no-deps --reinstall -e ./newton -e ./newton-neural
+   cd IsaacLab
+
+Train the state-increment checkpoint using the task's exploration environment. The example
+ships no model weights. You can reuse a matching checkpoint by setting ``MODEL`` to its path.
+
+.. code-block:: bash
+
+   TASK=IsaacContrib-Velocity-Flat-AnymalC
+   DATA=logs/neural/anymal_c_flat/trajectories
+   MODEL=logs/neural/anymal_c_flat/flashnerd.pt
+   uv run --no-sync python scripts/neural/record.py --task "$TASK" --dataset "$DATA" \
+       --num_envs 2048 --num_frames 2048
+   uv run --no-sync python scripts/neural/train.py --task "$TASK" --dataset "$DATA" \
+       --checkpoint "$MODEL" 'model.backbone_spans=[1,1]' agent.window=1 \
+       agent.batch_size=8192 agent.max_steps=20000
+
+The default scene launches the box at a standing robot. Use the same checkpoint in both modes.
+Add ``--viz newton`` on a machine with a display to watch the interaction.
+
+.. code-block:: bash
+
+   uv run --no-sync python scripts/neural/quadruped_contact.py --checkpoint "$MODEL" --coupling fast
+   uv run --no-sync python scripts/neural/quadruped_contact.py --checkpoint "$MODEL" --coupling admm
+
+* ``fast`` uses :class:`~isaaclab_neural.physics.NeRDSolverCfg` with Newton's
+  ``FloatingBaseCoupling``. Collision detection and the first stage of the box solve overlap
+  with prediction. The box solve uses the predicted motion of the contact points. The
+  opposing impulse corrects the floating base and individual joints along the contact path.
+  Treating the joint responses independently saves work but can change how far the box moves.
+* ``admm`` uses :class:`~isaaclab_newton.physics.coupling.CouplerAdmmCfg` with the robot and
+  box as separate entries. Newton iterates on the contact forces, and the robot uses its
+  full joint-space inertia to correct the same prediction each time. Only one prediction
+  enters the model history per frame. More iterations cost more and can still leave some
+  overlap. The settings in this example are specific to the robot, box and timestep.
+
+The robot already learned its foot support in training. Both modes keep the task's original
+foot colliders for the ground and use convex hulls of the visible links for the box.
+Neither mode solves the complete robot and box together in MuJoCo Warp. Compare against
+the numerical task before relying on the result for sustained pushing.
+
+To walk into the stationary box, train a velocity policy on the learned dynamics. The
+ordinary playback command exports the policy before starting its playback loop. Stop
+playback with Ctrl+C after it starts.
+
+.. code-block:: bash
+
+   uv run --no-sync isaaclab train --rl_library rsl_rl --task "$TASK" --num_envs 2048 \
+       --max_iterations 600 physics=newton_nerd env.sim.physics.solver_cfg.checkpoint="$MODEL"
+   uv run --no-sync isaaclab play --rl_library rsl_rl --task "$TASK" --num_envs 4 \
+       physics=newton_nerd env.sim.physics.solver_cfg.checkpoint="$MODEL"
+
+Set ``POLICY`` to the exported TorchScript file from your run. Only load trusted checkpoints.
+
+.. code-block:: bash
+
+   POLICY=logs/rsl_rl/anymal_c_flat_nerd/RUN/exported/policy.pt
+   uv run --no-sync python scripts/neural/quadruped_contact.py --checkpoint "$MODEL" --policy "$POLICY" --coupling fast
+   uv run --no-sync python scripts/neural/quadruped_contact.py --checkpoint "$MODEL" --policy "$POLICY" --coupling admm
 
 Evaluate an explicit policy
 ---------------------------

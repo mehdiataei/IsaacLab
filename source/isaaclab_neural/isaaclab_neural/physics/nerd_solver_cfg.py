@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Solver configuration (:class:`NeRDSolverCfg`) for standalone ``newton-neural`` state-increment models."""
+"""Solver configuration (:class:`NeRDSolverCfg`) for ``newton-neural`` state-increment models."""
 
 from __future__ import annotations
 
@@ -16,16 +16,18 @@ from isaaclab_newton.physics import NewtonSolverCfg
 from isaaclab.utils import configclass
 
 if TYPE_CHECKING:
+    from newton.solvers.experimental.coupled import FloatingBaseCoupling
+
     from .nerd_solver import NeRDSolver
 
 
 @configclass
 class NeRDSolverCfg(NewtonSolverCfg):
-    """Configuration for stepping a robot with ``newton-neural``'s standalone ``SolverNeRD``.
+    """Configuration for stepping a robot with ``newton-neural``'s ``SolverNeRD``.
 
     Use it as the solver of an ordinary :class:`~isaaclab_newton.physics.NewtonCfg`. Each solver step must
     match the checkpoint's frame duration. For a model trained on one task control period, declare that period
-    as ``sim.dt``, set ``decimation=1`` and ``num_substeps=1``. The native solver rejects a mismatched timestep.
+    as ``sim.dt``, set ``decimation=1`` and ``num_substeps=1``. The solver rejects a mismatched timestep.
 
     Example:
         .. code-block:: python
@@ -59,6 +61,16 @@ class NeRDSolverCfg(NewtonSolverCfg):
     ``torch.compile`` needs Triton for CUDA, and PyTorch installs it on Linux only. Elsewhere, such as on
     Windows, the default is ``False``: the model runs slower and is otherwise equivalent.
     """
+
+    coupling: FloatingBaseCoupling | None = None
+    """Optional single-pass coupling between the predicted floating robot and one free body per world.
+
+    For Newton ADMM, leave this unset and use this configuration as the robot entry in a
+    :class:`~isaaclab_newton.physics.coupling.CouplerAdmmCfg`.
+    """
+
+    overlap_inference: bool = False
+    """Run collision detection alongside prediction on CUDA. Requires a model independent of collision rows."""
 
     def validate_config(self) -> None:
         """Raise ``ValueError`` if :attr:`checkpoint` is empty or does not exist, with training instructions."""

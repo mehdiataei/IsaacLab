@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import warp as wp
 from isaaclab_newton.physics import NewtonSolver
-from newton import Model
+from newton import CollisionPipeline, Model
 from newton.solvers import SolverBase, SolverMuJoCo
 from newton_neural.models import NeRDBase
 from newton_neural.solvers import SolverNeRD, SolverNeRDMuJoCo, load_nerd
@@ -29,24 +29,22 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-COUPLING_ERROR = (
-    "steps a model, which keeps one history per world of the whole simulation and cannot yet run as an "
-    "entry of a coupled solver"
-)
-"""Error suffix returned by ``coupling_error()`` for neural solvers."""
+COUPLING_ERROR = "solves free-motion predictions inside MuJoCo Warp and cannot run as a coupled solver entry"
+"""Reason the free-motion solver rejects coupled entries."""
 
 
 class NeRDSolver(NewtonSolver):
-    """Isaac Lab ``NewtonSolver`` wrapper for ``newton-neural``'s standalone ``SolverNeRD``.
+    """Isaac Lab ``NewtonSolver`` wrapper for the state-predicting ``SolverNeRD``.
 
     Uses the ordinary Newton manager and backend. The task declares the model frame as its physics step.
     Key semantics declared to Isaac Lab:
 
     - Imports scenes with MuJoCo USD schemas so the resulting ``newton.Model`` matches recording.
-    - Uses Newton's collision pipeline; contact sensors read penetration-based normal-force estimates.
+    - Uses Newton's collision pipeline. The single-pass coupling reports solved forces on the free body.
+      Contact sensors on other pairs read penetration-based normal-force estimates.
     - Rejects IMU, PVA, and joint-wrench sensors (accelerations and reaction wrenches are not computed).
-    - External body forces have no effect, and each kind of runtime model mutation emits a ``NewtonNeuralWarning``
-      once.
+    - A coupled entry applies body wrenches to its prediction. Standalone prediction ignores external forces.
+    - Each kind of runtime model mutation emits a ``NewtonNeuralWarning`` once.
     - On CUDA, Isaac Lab captures the step into its physics-step CUDA graph (internal solver graphing disabled);
       any environment state write clears that world's streaming history.
     """
@@ -62,9 +60,15 @@ class NeRDSolver(NewtonSolver):
         return (SolverNeRD, SolverMuJoCo)
 
     @classmethod
-    def coupling_error(cls, cfg: NeRDSolverCfg, in_place: bool) -> str:
-        """Return why neural solvers cannot run inside Isaac Lab's coupled-solver wrapper."""
-        return COUPLING_ERROR
+    def coupling_error(cls, cfg: NeRDSolverCfg, in_place: bool) -> str | None:
+        """Let the outer solver provide contact forces to a floating robot entry."""
+        from newton.solvers.experimental.coupled import CouplingInterface
+
+        if not issubclass(SolverNeRD, CouplingInterface):
+            return "requires a newton-neural version with SolverNeRD coupling support"
+        if cfg.coupling is not None or cfg.overlap_inference:
+            return "must leave collision detection and coupling to the outer solver"
+        return None
 
     def build(self, model: Model, mode: wp.DeterministicMode, env_template: str | None) -> SolverNeRD:
         """Build ``SolverNeRD`` for the configured articulation and validate the Newton model."""
@@ -72,6 +76,14 @@ class NeRDSolver(NewtonSolver):
         device = wp.device_to_torch(model.device)
         nerd = load_nerd(cfg.checkpoint, device)
         require_articulation(nerd)
+        # Keep the default path compatible with the released standalone solver.
+        options = {}
+        if cfg.coupling is not None or cfg.overlap_inference:
+            options = {
+                "coupling": cfg.coupling,
+                "collision_pipeline": CollisionPipeline(model, **self.collision_args),
+                "overlap_inference": cfg.overlap_inference,
+            }
         solver = SolverNeRD(
             model,
             nerd,
@@ -80,14 +92,17 @@ class NeRDSolver(NewtonSolver):
             compile=default_compile(device) if cfg.compile is None else cfg.compile,
             # Disable internal solver graphs because Isaac Lab captures the full physics step itself.
             use_cuda_graph=False,
+            **options,
         )
         check_model(solver)
         logger.info(f"Built {solver}")
         return solver
 
     def applies_body_forces(self) -> bool:
-        """Return ``False`` (neural state-increment models ignore external body wrenches)."""
-        return False
+        """Only a coupled entry applies body wrenches to the prediction."""
+        from newton.solvers.experimental.coupled import ModelView
+
+        return isinstance(self.native.model, ModelView)
 
     def supports_capture(self) -> bool:
         """Return ``True`` on CUDA only (Warp CPU capture omits PyTorch ops)."""

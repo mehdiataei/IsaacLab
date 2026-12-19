@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import runpy
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,11 +20,13 @@ import newton
 import torch
 from isaaclab_neural.nerd import build_model
 from isaaclab_newton.physics import NewtonManager
+from newton.solvers.experimental import coupled
 from newton_neural import Frames
 from newton_neural.data import TrajectoryDataset
 from newton_neural.models import Precision
 from newton_neural.solvers import SolverNeRD
 
+from isaaclab.paths import ISAACLAB_ROOT
 from isaaclab.scene import InteractiveScene
 from isaaclab.sensors import ImuCfg
 from isaaclab.sim import SimulationContext
@@ -202,6 +205,36 @@ def test_nerd_task(checkpoint: Path, device: str, caplog: pytest.LogCaptureFixtu
             observations, *_ = env.step(_random_actions(env))
         assert observations["policy"].isfinite().all()
         assert list(backend.graphs) == ([("simulate", 1)] if captured else [])
+
+
+@pytest.mark.parametrize("device", test_devices(DeviceScope.CUDA))
+@pytest.mark.parametrize("mode", ["fast", "admm"])
+def test_nerd_box_contact(checkpoint: Path, device: str, mode: str):
+    """Compare the box example's hit and miss, then reset just the world with the impact."""
+    if not hasattr(coupled, "FloatingBaseCoupling") or not issubclass(SolverNeRD, coupled.CouplingInterface):
+        pytest.skip("Requires the floating-base coupling versions of Newton and newton-neural")
+    example = runpy.run_path(str(Path(ISAACLAB_ROOT) / "scripts/neural/quadruped_contact.py"))
+    cfg = nerd_task_cfg(TASK, checkpoint, 2, device, compile=False)
+    example["configure"](cfg, mode, walk=False)
+    with environment(TASK, cfg) as env:
+        env.reset()
+        box = env.scene["box"]
+        robot = env.scene["robot"]
+        initial = box.data.root_link_pose_w.torch.clone()
+        pose = initial.clone()
+        pose[1, 1] += 1.0
+        box.write_root_link_pose_to_sim_mask(root_pose=pose)
+        env.sim.forward()
+        actions = torch.zeros(env.num_envs, env.action_manager.total_action_dim, device=device)
+        for _ in range(10):
+            env.step(actions)
+        velocity = box.data.root_com_vel_w.torch
+        assert velocity[0, 0] > velocity[1, 0] + 0.1
+        assert robot.data.root_com_vel_w.torch[0, 0] < robot.data.root_com_vel_w.torch[1, 0]
+        missed = box.data.root_link_pose_w.torch[1].clone()
+        env.reset(torch.tensor([0], device=device))
+        torch.testing.assert_close(box.data.root_link_pose_w.torch[0], initial[0])
+        torch.testing.assert_close(box.data.root_link_pose_w.torch[1], missed)
 
 
 @pytest.mark.parametrize("device", test_devices(DeviceScope.CUDA))
